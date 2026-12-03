@@ -25,23 +25,27 @@ use RuntimeException;
  */
 final class DeadLetterObserverTest extends TestCase
 {
-    private string $errorLog = '';
-
-    private string|false $previousErrorLog = false;
-
-    protected function setUp(): void
+    /**
+     * Runs `$act` with `error_log()` redirected to a temp file and returns what was logged. A throwing
+     * observer is logged with error_log(); this keeps that out of the test output and lets a test assert on it.
+     * The redirect is made inside the test body (not in setUp) because PHPUnit 12 installs its own error_log
+     * capture right before the test method runs, and restored in `finally` so it can never leak.
+     */
+    private function captureErrorLog(callable $act): string
     {
-        // A throwing observer is logged with error_log(); keep that out of the test output and assert on it.
-        $this->errorLog = (string) tempnam(sys_get_temp_dir(), 'bq-observer');
-        $this->previousErrorLog = ini_set('error_log', $this->errorLog);
-    }
+        $file = (string) tempnam(sys_get_temp_dir(), 'bq-observer');
+        $previous = ini_set('error_log', $file);
 
-    protected function tearDown(): void
-    {
-        if ($this->previousErrorLog !== false) {
-            ini_set('error_log', $this->previousErrorLog);
+        try {
+            $act();
+
+            return (string) file_get_contents($file);
+        } finally {
+            if ($previous !== false) {
+                ini_set('error_log', $previous);
+            }
+            @unlink($file);
         }
-        @unlink($this->errorLog);
     }
 
     // -- Consume\DeadLetterPublisher::publish / publishRaw -----------------------------------------
@@ -124,12 +128,14 @@ final class DeadLetterObserverTest extends TestCase
         $transport = new RecordingTransport();
         $publisher = new DeadLetterPublisher($transport, observer: $observer);
 
-        $publisher->publish($this->message(), 'failed', null, null, 'orders'); // does not throw
-        $publisher->publishRaw($this->message(), '{}', 'orders');
+        $log = $this->captureErrorLog(function () use ($publisher): void {
+            $publisher->publish($this->message(), 'failed', null, null, 'orders'); // does not throw
+            $publisher->publishRaw($this->message(), '{}', 'orders');
+        });
 
         self::assertSame(2, $observer->calls);
         self::assertCount(2, $transport->payloads, 'both records were written');
-        self::assertStringContainsString('The dead-letter observer failed and was ignored', (string) file_get_contents($this->errorLog));
+        self::assertStringContainsString('The dead-letter observer failed and was ignored', $log);
     }
 
     public function test_a_publisher_without_an_observer_behaves_as_before(): void
@@ -196,12 +202,15 @@ final class DeadLetterObserverTest extends TestCase
         $observer = new ThrowingObserver();
         $producer = new RecordingKafkaProducer();
 
-        $retried = (new KafkaRetryRouter($producer, observer: $observer))->route($this->kafkaMessage(attempts: 4));
+        $retried = null;
+        $log = $this->captureErrorLog(function () use ($producer, $observer, &$retried): void {
+            $retried = (new KafkaRetryRouter($producer, observer: $observer))->route($this->kafkaMessage(attempts: 4));
+        });
 
         self::assertFalse($retried, 'still reported as dead-lettered');
         self::assertSame(['orders.dlq'], $producer->topics);
         self::assertSame(1, $observer->calls);
-        self::assertStringContainsString('The dead-letter observer failed and was ignored', (string) file_get_contents($this->errorLog));
+        self::assertStringContainsString('The dead-letter observer failed and was ignored', $log);
     }
 
     // -- Transport\KafkaConsumer::quarantine (poison) ----------------------------------------------
@@ -280,12 +289,14 @@ final class DeadLetterObserverTest extends TestCase
         $producer = new RecordingKafkaProducer();
         $client = new ScriptedKafkaClient([['payload' => 'not json', 'headers' => [], 'topic' => 'orders']]);
 
-        self::assertNull((new KafkaConsumer($client, $producer, observer: $observer))->receive()); // does not throw
+        $log = $this->captureErrorLog(function () use ($client, $producer, $observer): void {
+            self::assertNull((new KafkaConsumer($client, $producer, observer: $observer))->receive()); // does not throw
+        });
 
         self::assertSame(['orders.dlq'], $producer->topics);
         self::assertSame(1, $observer->calls);
         self::assertSame(1, $client->commits, 'the offset is committed regardless of the observer');
-        self::assertStringContainsString('The dead-letter observer failed and was ignored', (string) file_get_contents($this->errorLog));
+        self::assertStringContainsString('The dead-letter observer failed and was ignored', $log);
     }
 
     // -- helpers -----------------------------------------------------------------------------------

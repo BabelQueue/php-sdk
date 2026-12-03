@@ -9,6 +9,12 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.31.0] - 2026-12-03
+
+### Changed
+- **Requires PHP 8.3+** (was `^8.2`; ADR-0042). `composer.json` now requires `php: ^8.3`, and the CI matrix drops PHP 8.2.
+- Dev dependency `phpunit/phpunit` is now `^11.5|^12.5` (PHPUnit 10 is no longer supported); the test suite runs on PHPUnit 11 and 12.
+
 ## [1.30.0] - 2026-11-22
 
 Implements ADR-0040 (open `lang` tag): the producer schema's closed `lang` enum is replaced by the pattern

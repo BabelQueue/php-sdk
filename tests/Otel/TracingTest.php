@@ -686,7 +686,8 @@ final class RecordingLogger extends AbstractLogger
     /** @var list<array<string, mixed>> the context of every warning */
     public array $warnings = [];
 
-    public function log($level, string|\Stringable $message, array $context = []): void
+    // `$message` stays untyped so the signature is compatible with psr/log 1.x (the lowest supported) through 3.x.
+    public function log($level, $message, array $context = []): void
     {
         if ($level === 'warning') {
             $this->warnings[] = $context;

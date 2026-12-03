@@ -22,6 +22,8 @@ framework-less PHP app, or to build a new adapter.
 composer require babelqueue/php-sdk
 ```
 
+Requires PHP 8.3+ and `ext-json`.
+
 ## What's in here
 
 | Area | Class | Role |
