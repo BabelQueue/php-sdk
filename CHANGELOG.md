@@ -13,7 +13,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 Vendors conformance 1.12.0 (a `redis_layout.reserve` version-gate block and a corrected `processing_sweep` fixture). No
 source, wire or behaviour change: the core does not consume from Redis, so the runner keeps skipping the `redis_layout`
-blocks and the envelope stays at `schema_version: 1`.
+blocks and the envelope stays at `schema_version: 1`. The new `redis_layout.dlq_key` and `legacy_dlq_key` blocks (ADR-0043) are
+reported as `skip` too (no Redis consumer; `dlq_key` carries a conformance exception for a publish-only Redis transport).
 
 ### Changed
 - Vendored conformance suite `tests/conformance` and the CI / release pin (`BQ_CONFORMANCE_VERSION`) moved from 1.11.0 to
