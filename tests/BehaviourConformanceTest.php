@@ -1223,10 +1223,14 @@ final class BehaviourConformanceTest extends TestCase
      * the framework workers), so the consumer behaviour is run by `babelqueue/laravel` against its real
      * `BabelQueueRedisQueue`. Here the blocks are recorded as skips, which is only valid while
      * `BQ_REQUIRE_REDIS` is unset (the manifest runner contract); with it set they fail loudly.
+     * `dlq_key` (conformance 1.12.0, ADR-0043) is skipped on the same ground: its description in the vendored
+     * `manifest.json` (and the README row) carries an explicit exception for a package whose Redis transport
+     * only publishes and has no consumer (`php-sdk` `RedisTransport`, ADR-0010); every case there starts with a
+     * `reserve` step. `babelqueue/laravel` runs the block against live Redis.
      */
     public function test_redis_layout_consumer_blocks_belong_to_the_framework_adapter(): void
     {
-        $subs = ['migrate', 'reserve', 'pcall_poison', 'release', 'processing_sweep', 'processing_token', 'late_ack', 'identical_copies', 'retry_after_null', 'lrem_count', 'malformed_member', 'orphan', 'legacy_release_gate', 'legacy_dlq_gate'];
+        $subs = ['migrate', 'reserve', 'pcall_poison', 'release', 'processing_sweep', 'processing_token', 'late_ack', 'identical_copies', 'retry_after_null', 'lrem_count', 'malformed_member', 'orphan', 'legacy_release_gate', 'legacy_dlq_gate', 'dlq_key', 'legacy_dlq_key'];
 
         if (getenv('BQ_REQUIRE_REDIS') !== false && getenv('BQ_REQUIRE_REDIS') !== '') {
             self::fail('BQ_REQUIRE_REDIS is set but php-sdk has no Redis consumer to run the behavioural redis_layout blocks (' . implode(', ', $subs) . '); they run in babelqueue/laravel (ADR-0033 A12, ADR-0010).');
