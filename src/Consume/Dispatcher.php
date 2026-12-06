@@ -42,8 +42,11 @@ use Throwable;
  *  - without one, on **Pulsar** ({@see PulsarMessage}): acknowledged, dropped and logged;
  *  - without one, on **Kafka** ({@see KafkaMessage}) or any other message type: the exception is
  *    rethrown. The `Dispatcher` drops only a {@see PulsarMessage}; over Kafka the
- *    {@see \BabelQueue\Transport\KafkaRetryRouter} or the consumer decides (a drop there would commit
- *    the offset and lose the record), and for an unknown message type the previous behaviour is kept. **Note for Kafka users:** the default cap
+ *    {@see \BabelQueue\Transport\KafkaRetryRouter} or the consumer decides: with no DLQ and no retry tier
+ *    {@see \BabelQueue\Transport\KafkaConsumer::consume()} retries the record in place up to its own `maxAttempts` and
+ *    ends it with a logged terminal drop (commit), so a rethrow never loops forever; with a publisher (here) or a
+ *    router (`KafkaConsumer`'s `retryRouter`) that bound is off and this cap / the router owns it; for an unknown
+ *    message type the previous behaviour is kept. **Note for Kafka users:** the default cap
  *    (3) dead-letters a record with a publisher at its third delivery, before a `KafkaRetryRouter` with
  *    its default `maxAttempts` of 5; pass `maxAttempts: 0` (or no publisher) to leave the cap to the router.
  *
@@ -83,7 +86,14 @@ use Throwable;
  * `fail` and `release` behave alike (a version-gated delivery is never released). Kafka is out of scope of this rule: a
  * version-gated Kafka record keeps the unknown-URN path.
  *
- * A drop is logged through `$onDrop($message, $why)` (default: `error_log`); it never carries the body.
+ * **A drop is a terminal drop and is always logged (ADR-0044).** Whenever the Dispatcher acknowledges a message it
+ * did not handle and kept nowhere (the DLQ is off or has no target), it writes one warning through
+ * `$onDrop($message, $why, $reason)` (default: `error_log`, {@see TerminalDrop}): `reason` is `exhausted`,
+ * `unknown_urn` or `dead_letter_disabled`, and the record carries `meta_id`, `trace_id`, `queue` and the counted
+ * `attempts`. The `dead_letter` strategy with dead-lettering off is a `dead_letter_disabled` drop on every message
+ * type, Kafka included. The explicit `delete` strategy is the operator's choice: an unknown URN under it is silent
+ * and a poison body under it calls `$onDrop` with a null `$reason` (not a terminal drop). The record never carries
+ * the body.
  *
  * **Retry backoff (ADR-0034 §9, opt-in).** Hand it a {@see RetryBackoff} and a consumer that releases
  * a failed message with a delay asks {@see self::retryDelaySeconds()} for the seconds to pass to its
@@ -107,8 +117,10 @@ final class Dispatcher
      * @param  string  $onUnknownUrn  one of {@see UnknownUrnStrategy}
      * @param  int  $maxAttempts  total deliveries a message gets, the first included (default 3); 0 = no cap
      * @param  DeadLetterPublisher|null  $deadLetters  where exhausted / poison messages go; null = dead-lettering off
-     * @param  \Closure|null  $onDrop  `fn(ConsumedMessage $message, string $why): void`, called whenever the
-     *                                 Dispatcher acknowledges and drops a message; null = log via `error_log`
+     * @param  \Closure|null  $onDrop  `fn(ConsumedMessage $message, string $why, ?string $reason): void`, called
+     *                                 whenever the Dispatcher acknowledges and drops a message (`$reason` is a
+     *                                 {@see TerminalDrop} reason, null for an explicit `delete`); null = the ADR-0044
+     *                                 warning via `error_log`
      */
     public function __construct(
         private readonly string $onUnknownUrn = UnknownUrnStrategy::FAIL,
@@ -118,6 +130,52 @@ final class Dispatcher
         private readonly ?\Closure $onRetry = null,
         private readonly ?\Closure $onDrop = null,
     ) {
+    }
+
+    /**
+     * The configured delivery cap (`0` = no cap). With a publisher it is the single bound of the in-place retry in
+     * {@see \BabelQueue\Transport\KafkaConsumer}, which falls back to its own `maxAttempts` only when this is 0.
+     */
+    public function maxAttempts(): int
+    {
+        return $this->maxAttempts;
+    }
+
+    /**
+     * Whether a {@see DeadLetterPublisher} is configured: the {@see \BabelQueue\Transport\KafkaConsumer} then leaves
+     * the retry / dead-letter decision of a failing handler to this Dispatcher instead of bounding it itself.
+     */
+    public function hasDeadLetters(): bool
+    {
+        return $this->deadLetters !== null;
+    }
+
+    /**
+     * End a message whose handler kept failing, on behalf of a consumer that has its own bound on in-place retries
+     * ({@see \BabelQueue\Transport\KafkaConsumer}, tiers absent): write the `failed` (`unknown_urn` for an
+     * {@see UnknownUrnException}) record to `<queue>.dlq` with `$counted` as `dead_letter.attempts`, or, when no
+     * publisher can name the queue, drop it with the ADR-0044 warning. The caller commits after a normal return.
+     *
+     * @param  int  $counted  the delivery count reached (ADR-0036 decision 8)
+     *
+     * @throws DeadLetterWriteFailed When the record cannot be written (the delivery stays unsettled)
+     */
+    public function settleExhausted(ConsumedMessage $message, Throwable $e, int $counted): void
+    {
+        $unknown = $e instanceof UnknownUrnException;
+        $reason = $unknown ? 'unknown_urn' : 'failed';
+
+        if ($this->canDeadLetter($message, $reason)) {
+            $this->deadLetter($message, $reason, $e, $counted);
+
+            return;
+        }
+
+        $this->drop(
+            $message,
+            'the handler kept failing and no dead-letter publisher can name its queue',
+            $unknown ? TerminalDrop::UNKNOWN_URN : TerminalDrop::EXHAUSTED,
+        );
     }
 
     /**
@@ -184,7 +242,7 @@ final class Dispatcher
                 }
 
                 if ($message instanceof PulsarMessage || $this->isUnaddressable($message)) {
-                    $this->drop($message, 'the handler kept failing and no dead-letter publisher can name its queue');
+                    $this->drop($message, 'the handler kept failing and no dead-letter publisher can name its queue', TerminalDrop::EXHAUSTED);
 
                     return;
                 }
@@ -269,7 +327,7 @@ final class Dispatcher
 
         if ($this->deadLetters === null || $queue === null || $queue === '' || $body === null) {
             // Dead-lettering is off (or the record cannot be addressed): ack, drop and log, visibly.
-            $this->drop($message, 'unsupported bq-schema-version, no dead-letter publisher can write the raw record');
+            $this->drop($message, 'unsupported bq-schema-version, no dead-letter publisher can write the raw record', TerminalDrop::DEAD_LETTER_DISABLED);
 
             return;
         }
@@ -281,7 +339,7 @@ final class Dispatcher
     {
         switch ($this->onUnknownUrn) {
             case UnknownUrnStrategy::DELETE:
-                $this->drop($message, 'poison body, on_unknown_urn is delete');
+                $this->drop($message, 'poison body, on_unknown_urn is delete', null);
 
                 return;
 
@@ -292,7 +350,7 @@ final class Dispatcher
                     return;
                 }
 
-                $this->dropOrRethrow($message, 'poison body, on_unknown_urn is dead_letter and no dead-letter publisher can name its queue', null, true);
+                $this->dropOrRethrow($message, 'poison body, on_unknown_urn is dead_letter and no dead-letter publisher can name its queue', TerminalDrop::DEAD_LETTER_DISABLED, null, true);
 
                 return;
 
@@ -307,7 +365,7 @@ final class Dispatcher
 
                 // No publisher: the bounded `fail` path (a poison body is never released forever).
                 if ($this->exhausted($message)) {
-                    $this->dropOrRethrow($message, 'poison body, attempts exhausted and no dead-letter publisher can name its queue');
+                    $this->dropOrRethrow($message, 'poison body, attempts exhausted and no dead-letter publisher can name its queue', TerminalDrop::EXHAUSTED);
 
                     return;
                 }
@@ -330,7 +388,7 @@ final class Dispatcher
                 }
 
                 // Dead-lettering is off: the strategy degrades to delete, visibly.
-                $this->dropOrRethrow($message, sprintf('no handler for URN [%s], on_unknown_urn is dead_letter and no dead-letter publisher can name its queue', $message->getUrn()), null, true);
+                $this->dropOrRethrow($message, sprintf('no handler for URN [%s], on_unknown_urn is dead_letter and no dead-letter publisher can name its queue', $message->getUrn()), TerminalDrop::DEAD_LETTER_DISABLED, null, true);
 
                 return;
 
@@ -351,7 +409,7 @@ final class Dispatcher
                     return;
                 }
 
-                $this->dropOrRethrow($message, sprintf('no handler for URN [%s], attempts exhausted and no dead-letter publisher can name its queue', $message->getUrn()), $e);
+                $this->dropOrRethrow($message, sprintf('no handler for URN [%s], attempts exhausted and no dead-letter publisher can name its queue', $message->getUrn()), TerminalDrop::UNKNOWN_URN, $e);
         }
     }
 
@@ -405,16 +463,18 @@ final class Dispatcher
     }
 
     /**
-     * Drop a message the Dispatcher cannot dead-letter: acknowledge it and log on Pulsar, and on Kafka when a
-     * publisher is set but the topic is unknown ({@see self::isUnaddressable()}); rethrow on Kafka without any
-     * publisher, where a normal return would commit the offset and lose the record, and for a message type the
-     * Dispatcher does not know (the previous behaviour). `$strategy` marks the `dead_letter` strategy
-     * degrading to `delete` (§3): that is the configured behaviour, so every non-Kafka type acks and logs.
+     * Drop a message the Dispatcher cannot dead-letter: acknowledge it and log (a terminal drop, ADR-0044), on Pulsar,
+     * and on Kafka when a publisher is set but the topic is unknown ({@see self::isUnaddressable()}); rethrow on
+     * Kafka without any publisher, where the consumer's bounded retry ({@see \BabelQueue\Transport\KafkaConsumer})
+     * or a {@see \BabelQueue\Transport\KafkaRetryRouter} takes the terminal decision, and for a message type the
+     * Dispatcher does not know (the previous behaviour). `$strategy` marks the `dead_letter` strategy with
+     * dead-lettering off (§3, ADR-0044 decision 4): that is a terminal drop on every message type, Kafka included
+     * (retrying it would never produce a DLQ record), so it never rethrows.
      */
-    private function dropOrRethrow(ConsumedMessage $message, string $why, ?Throwable $e = null, bool $strategy = false): void
+    private function dropOrRethrow(ConsumedMessage $message, string $why, string $reason, ?Throwable $e = null, bool $strategy = false): void
     {
-        if ($message instanceof PulsarMessage || $this->isUnaddressable($message) || ($strategy && ! $message instanceof KafkaMessage)) {
-            $this->drop($message, $why);
+        if ($strategy || $message instanceof PulsarMessage || $this->isUnaddressable($message)) {
+            $this->drop($message, $why, $reason);
 
             return;
         }
@@ -423,22 +483,32 @@ final class Dispatcher
     }
 
     /**
-     * Acknowledge-and-drop bookkeeping: tell `$onDrop`, or log. Never logs the body.
+     * Acknowledge-and-drop bookkeeping: tell `$onDrop`, or write the ADR-0044 warning. Never logs the body.
+     *
+     * `$reason` is a {@see TerminalDrop} reason; null marks an explicit `delete` strategy (the operator chose to
+     * ignore the message, so it is not a terminal drop and carries no `reason`). `$onDrop` receives it as the third
+     * argument.
      */
-    private function drop(ConsumedMessage $message, string $why): void
+    private function drop(ConsumedMessage $message, string $why, ?string $reason): void
     {
         if ($this->onDrop !== null) {
-            ($this->onDrop)($message, $why);
+            ($this->onDrop)($message, $why, $reason);
 
             return;
         }
 
-        $id = $message->getMeta()['id'] ?? null;
-        error_log(sprintf(
-            '[babelqueue] dropped a message (id %s, delivery %d): %s',
-            is_string($id) && $id !== '' ? $id : 'unknown',
-            $this->counted($message),
-            $why,
-        ));
+        if ($reason === null) {
+            $id = $message->getMeta()['id'] ?? null;
+            error_log(sprintf(
+                '[babelqueue] dropped a message (id %s, delivery %d): %s',
+                is_string($id) && $id !== '' ? $id : 'unknown',
+                $this->counted($message),
+                $why,
+            ));
+
+            return;
+        }
+
+        TerminalDrop::log(TerminalDrop::describe($message, $reason, $this->counted($message), $why));
     }
 }

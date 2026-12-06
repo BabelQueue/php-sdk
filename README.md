@@ -342,6 +342,35 @@ acknowledged, dropped and logged; otherwise the **raw record** (the original byt
 written to `<queue>.dlq` and the delivery is acknowledged. If that write fails the delivery stays unsettled (a
 negative acknowledgement) and the write is tried again on the redelivery. A Kafka record keeps the unknown-URN path.
 
+## When the DLQ is off: terminal drops and bounded retry (ADR-0044)
+
+The DLQ is opt-in. When there is no `DeadLetterPublisher` (or no queue to name `<queue>.dlq`), a message the SDK
+acknowledges or commits without handling it is a **terminal drop**, and it is never silent: exactly one warning is
+written per drop, through the `Dispatcher`'s / `KafkaConsumer`'s `onDrop` hook or, by default, `error_log`:
+
+```
+[babelqueue] Terminal drop: reason=exhausted meta_id=m-1 trace_id=t-1 queue=orders attempts=3 -- <detail>
+```
+
+`reason` is `exhausted` (a handler that kept failing, or a poison body on the bounded retry path, reached
+`maxAttempts`), `unknown_urn` (an unknown URN under `fail` reached it) or `dead_letter_disabled` (the SDK was to
+dead-letter: the `dead_letter` strategy, a poison body, a version-gated delivery). `meta_id` and `trace_id` are empty
+when the body is not an envelope, `attempts` is the counted value, and the body is never logged. An explicit
+`on_unknown_urn: delete` is the operator's choice and not a terminal drop. The `dead_letter` strategy with the DLQ off
+never writes a DLQ record.
+
+No retry loop is unbounded: without a retry tier, `KafkaConsumer::consume()` hands a record whose handler throws to the
+handler again in place (offset uncommitted in between), up to its `maxAttempts` (default 3, at least 1). Nothing is
+written on the first failures; at the bound a `Dispatcher` with a `DeadLetterPublisher` writes the record to `<topic>.dlq`
+(the bound is that Dispatcher's own `maxAttempts`; the consumer's applies only when it is 0) and any other handler gets the warning above, and the offset is committed, so a failed record is never passed over by the
+next commit unlogged. With retry tiers (pass the `retryRouter`, or `maxAttempts: null`) the router owns the record. A
+`deadLetterProducer` only receives poison records and does not change this. A failed DLQ or retry write
+(`DeadLetterWriteFailed`, also what `KafkaRetryRouter::route()` raises for a failed produce) is not a terminal drop; that
+record stays unsettled.
+
+A body with a lone UTF-16 surrogate escape (`"\ud800"`, a member name included) is poison in every SDK (ADR-0045, RFC 7493
+section 2.1): PHP's `json_decode` already refuses it, so the codec returns `[]` and the consumers take the poison route.
+
 ## Pulsar consumer: retry, queue name and subscription type
 
 `PulsarConsumer` + `Consume\Dispatcher` bound every message (`maxAttempts`, default 3; ADR-0036). A failing
@@ -380,7 +409,7 @@ declare it: `new PulsarConsumer($client, subscriptionType: 'Shared')` (or have t
 `PulsarWebSocketClient` / `PulsarServiceEndpoint`). A retry whose topic is still unknown throws as well, unless the subscription is known to be
 `Shared` / `Key_Shared`. Nothing is ever written to `default.dlq`: the DLQ is `<the consumer's queue>.dlq` (never picked from the
 envelope's `meta.queue`), and when the queue is unknown the `Dispatcher` treats a message that needs the DLQ as having
-no publisher (dropped and logged on Pulsar, rethrown on Kafka); a publisher that is set but cannot name the queue is dropped and logged on both. A `KafkaConsumerClient` reports the topic in the `topic` key of its `receive()` frame (else `KafkaConsumer`'s `$topic` argument, else the client's single `KafkaSubscriptionDescriptor` topic); `KafkaMessage::queue()` carries it. When it is unknown (a multi-topic subscription), a poison record is committed and dropped with a log line (section 6.5; the partition is never wedged) and so does the `Dispatcher` when it has a publisher (a rethrow would redeliver a record that can never be addressed); only with no publisher at all does it rethrow on Kafka.
+no publisher (dropped and logged on Pulsar, rethrown on Kafka); a publisher that is set but cannot name the queue is dropped and logged on both. A `KafkaConsumerClient` reports the topic in the `topic` key of its `receive()` frame (else `KafkaConsumer`'s `$topic` argument, else the client's single `KafkaSubscriptionDescriptor` topic); `KafkaMessage::queue()` carries it. When it is unknown (a multi-topic subscription), a poison record is committed and dropped with a log line (section 6.5; the partition is never wedged) and so does the `Dispatcher` when it has a publisher (a rethrow would redeliver a record that can never be addressed); only with no publisher at all does it rethrow on Kafka under `fail` / `release` (the `KafkaConsumer` bounds that retry, see the next section), while the `dead_letter` strategy with no publisher is a logged terminal drop on Kafka too.
 
 **Out of the box: `PulsarWebSocketSubscription`.** The SDK's own consumer client reads a subscription over
 `/ws/v2/consumer/...` and reports its topic, subscription type, service URL and token, so this is the whole setup, and

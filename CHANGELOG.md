@@ -9,6 +9,52 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.32.0] - 2026-12-05
+
+Implements ADR-0044 (DLQ-disabled fate) and ADR-0045 (a lone surrogate escape is poison) and vendors conformance 1.13.0.
+Nothing on the wire changes and the envelope stays at `schema_version: 1`.
+
+### Changed
+- **Every terminal drop writes one warning (ADR-0044).** The `Consume\Dispatcher`'s drop, the `KafkaConsumer`'s poison
+  commit with no DLQ producer (it used to commit silently) and its new bounded-retry drop all write
+  `[babelqueue] Terminal drop: reason=<exhausted|unknown_urn|dead_letter_disabled> meta_id=... trace_id=... queue=...
+  attempts=...` through the new `Consume\TerminalDrop` helper (`error_log` unless an `onDrop` is given; fields are cut on a UTF-8 character boundary). The `Dispatcher`'s
+  `$onDrop` closure now receives the reason as a third argument (a closure that takes two arguments keeps working); it is
+  `null` for a poison body under the explicit `delete` strategy, which is not a terminal drop. The default log line of the
+  `Dispatcher` changed from `dropped a message (id ..., delivery ...): ...` to the format above.
+- **The `dead_letter` strategy with no DLQ publisher is a logged terminal drop on Kafka too** (`reason:
+  dead_letter_disabled`). `Dispatcher` used to rethrow it on Kafka, which left the record uncommitted for good. `fail` and
+  `release` still rethrow there and are bounded by the `KafkaConsumer` below.
+- **`KafkaConsumer::consume()` no longer leaves a failing record behind, and never retries it without end (ADR-0044,
+  broker-bindings.md section 6.5 "No tiers and no DLQ").** Without a retry tier, a handler that throws gets the same
+  record again in place, with the offset uncommitted in between, up to the new `maxAttempts` deliveries (default 3, at
+  least 1; the count is at least the `bq-attempts` the record carries plus one). The first failures write nothing. At the
+  bound the offset is committed after the record is *ended*: a `Dispatcher` with a `DeadLetterPublisher` writes it to
+  `<topic>.dlq` (`dead_letter.attempts` = the count; each in-place delivery is handed to the Dispatcher with `attempts`
+  raised by one, and the bound is the Dispatcher's own `maxAttempts`, lower or higher than the consumer's; only a Dispatcher cap of 0 falls back to the consumer's `maxAttempts`);
+  any other handler gets one `exhausted` / `unknown_urn` warning (a terminal drop). Before, the record was left
+  uncommitted once and the next successful record's commit silently moved past it (rdkafka commits the last received
+  record), with no DLQ record and no log. The bound is off only with a `retryRouter:` (tiers exist and the router owns
+  the retry; the record then stays uncommitted with a one-line `error_log` warning) or `maxAttempts: null`. The
+  poison-only `deadLetterProducer` does not switch it off (it never receives a handler failure). New optional
+  arguments: `maxAttempts`, `onDrop` (`fn(string $record, string $reason): void`), `retryRouter`; new
+  `Dispatcher::hasDeadLetters()` and `Dispatcher::settleExhausted()`, and `KafkaMessage::withAttempts()`.
+- **`KafkaRetryRouter::route()` raises `DeadLetterWriteFailed` when its retry / DLQ produce fails** (the producer's
+  exception is `getPrevious()`), instead of the raw producer exception, so a consumer never counts a transient broker
+  failure as a handler failure or drops the record. `BabelQueueException` (no tiers, a delay above the largest tier) is
+  unchanged. A failed DLQ write stays unsettled (ADR-0044 section 5).
+- A poison Kafka record with no DLQ producer, or whose topic cannot be named, is still committed but now with a
+  `dead_letter_disabled` warning; the old "poison Kafka record was dropped" line is the detail of that record.
+- Vendored conformance suite `tests/conformance` and the CI / release pin (`BQ_CONFORMANCE_VERSION`) moved from 1.12.0 to
+  1.13.0. The `pulsar_exhaustion` / `version_gate_pulsar` runners assert `expect.outcome` only (`outcome_no_writer` left the
+  suite), and the new `redis_layout.dlq_disabled` / `legacy_dlq_disabled` blocks are reported as `skip` (no Redis consumer).
+
+### Added
+- `BabelQueue\Consume\TerminalDrop`: the ADR-0044 record (`describe()`, `describeRaw()`, `log()`), with the three `reason`
+  constants. Values taken from the body are stripped of control characters so a body cannot forge a log line.
+- Tests pinning ADR-0045 (`LoneSurrogateTest`): the codec and the strict classifier refuse a lone surrogate escape anywhere
+  in the body (PHP's `json_decode` already did), and accept valid pairs, the boundary code units and an escaped backslash.
+
 ## [1.31.1] - 2026-12-05
 
 Vendors conformance 1.12.0 (a `redis_layout.reserve` version-gate block and a corrected `processing_sweep` fixture). No

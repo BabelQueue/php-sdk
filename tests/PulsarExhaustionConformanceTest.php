@@ -23,7 +23,8 @@ use Throwable;
  * through the real `PulsarConsumer::receive()` (attempts reconciliation) and the real `Consume\Dispatcher`.
  *
  * For the PHP `Dispatcher` "dead_letter: on" means a {@see DeadLetterPublisher} is configured, so `off` means
- * no publisher and nothing can be written; a row that differs there carries `expect.outcome_no_writer`.
+ * no publisher and nothing can be written. Since conformance 1.13.0 (ADR-0044 decision 4) `dead_letter: off` has one
+ * meaning everywhere, no DLQ write, and every row asserts `expect.outcome` whatever the writer.
  * Observed outcome: `retry` = the Dispatcher rethrows (the consumer loop releases), `dlq` = one record on
  * the transport, `drop` = it returns normally without writing (acknowledge).
  */
@@ -119,9 +120,8 @@ final class PulsarExhaustionConformanceTest extends TestCase
         }
 
         $expect = $case['expect'];
-        $want = ! $writer && isset($expect['outcome_no_writer']) ? $expect['outcome_no_writer'] : $expect['outcome'];
         $label = $case['name'] . ' <' . substr($body, 0, 20) . '>';
-        $this->assertSame($want, $outcome, $label);
+        $this->assertSame($expect['outcome'], $outcome, $label);
 
         if ($outcome !== 'dlq') {
             return;

@@ -213,6 +213,11 @@ final class EnvelopeCodec
      * accepted. An empty "data":[] is tolerated as {} because php-sdk <= 1.16.0
      * encoded an empty payload that way.
      *
+     * A body with a lone UTF-16 surrogate escape in any string (`"\ud800"`, in a member name or a value, at any
+     * depth) is poison too (ADR-0045, I-JSON): `json_decode` fails with `JSON_ERROR_UTF16`, so the result is []
+     * and nothing is substituted or carried through; a valid pair (`"\ud83d\ude00"`) and an escaped backslash
+     * (`"\\ud800"`) decode normally.
+     *
      * @param  (callable(string, string): void)|null  $onWarning  Per-call warning
      *     sink; falls back to {@see setWarningHandler()} then error_log().
      * @return array<string, mixed>

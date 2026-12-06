@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace BabelQueue\Tests;
 
+use BabelQueue\Codec\EnvelopeCodec;
 use BabelQueue\Consume\DeadLetterPublisher;
+use BabelQueue\Consume\DeadLetterWriteFailed;
 use BabelQueue\Consume\Dispatcher;
 use BabelQueue\Contracts\Transport;
 use BabelQueue\Exceptions\UnknownUrnException;
@@ -12,6 +14,7 @@ use BabelQueue\Transport\KafkaConsumer;
 use BabelQueue\Transport\KafkaConsumerClient;
 use BabelQueue\Transport\KafkaMessage;
 use BabelQueue\Transport\KafkaProducer;
+use BabelQueue\Transport\KafkaRetryRouter;
 use BabelQueue\Transport\KafkaSubscriptionDescriptor;
 use BabelQueue\Transport\KeyedKafkaProducer;
 use Mockery;
@@ -123,21 +126,31 @@ final class KafkaConsumerTest extends TestCase
         $this->assertSame('urn:babel:orders:created', $handled);
     }
 
-    public function test_consume_does_not_commit_when_the_handler_throws(): void
+    public function test_consume_does_not_commit_when_the_handler_throws_and_tiers_own_the_retry(): void
     {
-        $client = Mockery::mock(KafkaConsumerClient::class);
-        $client->shouldReceive('receive')->once()->andReturn($this->raw(['bq-attempts' => '0']));
-        $client->shouldNotReceive('commit');
+        // Each way of saying "something else settles a failure": no bound, a retry router.
+        $producer = Mockery::mock(KafkaProducer::class);
+        $router = new KafkaRetryRouter($producer);
 
-        $calls = 0;
-        (new KafkaConsumer($client))->consume(
-            function (KafkaMessage $m): void {
-                throw new RuntimeException('boom');
-            },
-            function () use (&$calls): bool {
-                return $calls++ >= 1;
-            },
-        );
+        foreach ([['maxAttempts' => null], ['retryRouter' => $router]] as $options) {
+            $client = Mockery::mock(KafkaConsumerClient::class);
+            $client->shouldReceive('receive')->once()->andReturn($this->raw(['bq-attempts' => '0']));
+            $client->shouldNotReceive('commit');
+
+            $calls = 0;
+            $handled = 0;
+            (new KafkaConsumer($client, ...$options))->consume(
+                function (KafkaMessage $m) use (&$handled): void {
+                    $handled++;
+                    throw new RuntimeException('boom');
+                },
+                function () use (&$calls): bool {
+                    return $calls++ >= 1;
+                },
+            );
+
+            $this->assertSame(1, $handled, 'no in-place retry: the retry router owns it');
+        }
 
         $this->addToAssertionCount(1);
     }
@@ -231,36 +244,38 @@ final class KafkaConsumerTest extends TestCase
         $this->assertSame(2, $message->attempts());
     }
 
-    public function test_a_gated_message_never_reaches_a_handler_and_stays_uncommitted(): void
+    public function test_a_gated_message_never_reaches_a_handler_and_ends_as_a_logged_drop_without_a_dlq(): void
     {
         $client = Mockery::mock(KafkaConsumerClient::class);
         $client->shouldReceive('receive')->once()->andReturn(
             $this->raw(['bq-schema-version' => '2', 'bq-job' => 'urn:babel:orders:created'], '{not json'),
         );
-        $client->shouldNotReceive('commit');
+        $client->shouldReceive('commit')->once();
 
         $handled = false;
         $dispatcher = (new Dispatcher())->on('urn:babel:orders:created', function () use (&$handled): void {
             $handled = true;
         });
 
-        $thrown = null;
+        $thrown = [];
         $calls = 0;
-        (new KafkaConsumer($client))->consume(function (KafkaMessage $m) use ($dispatcher, &$thrown): void {
+        [$drops, $onDrop] = $this->dropSink();
+        (new KafkaConsumer($client, onDrop: $onDrop))->consume(function (KafkaMessage $m) use ($dispatcher, &$thrown): void {
             try {
                 $dispatcher($m);
             } catch (UnknownUrnException $e) {
-                $thrown = $e;
+                $thrown[] = $e;
 
-                throw $e; // consume() leaves the record uncommitted on a throwing handler
+                throw $e; // retried in place up to the cap, then committed and logged (ADR-0044)
             }
         }, function () use (&$calls): bool {
             return $calls++ >= 1;
         });
 
         $this->assertFalse($handled);
-        $this->assertNotNull($thrown);
-        $this->assertStringContainsString('babelqueue:unsupported-schema-version:2', $thrown->getMessage());
+        $this->assertCount(3, $thrown);
+        $this->assertStringContainsString('babelqueue:unsupported-schema-version:2', $thrown[0]->getMessage());
+        $this->assertSame('unknown_urn', $drops[0][0]);
     }
 
     public function test_a_gated_message_is_dead_lettered_with_its_original_bytes(): void
@@ -625,5 +640,466 @@ final class KafkaConsumerTest extends TestCase
 
         $this->assertNotNull($message);
         $this->assertSame(KafkaConsumer::UNSUPPORTED_SCHEMA_URN_PREFIX . '2', $message->getUrn());
+    }
+
+    // -- ADR-0044: a logged terminal drop, and a retry that always ends ------------------------------------
+
+    /**
+     * A client that hands the same record back `$times` times (a broker that redelivers in place) and counts commits.
+     *
+     * @param  array{payload: string, headers: array<string, string>, topic?: string}  $record
+     */
+    private function redelivering(array $record, int $times): object
+    {
+        return new class ($record, $times) implements KafkaConsumerClient {
+            public int $commits = 0;
+
+            public int $polls = 0;
+
+            /** @param array{payload: string, headers: array<string, string>, topic?: string} $record */
+            public function __construct(private readonly array $record, private readonly int $times)
+            {
+            }
+
+            public function receive(): ?array
+            {
+                return $this->polls++ < $this->times ? $this->record : null;
+            }
+
+            public function commit(): void
+            {
+                $this->commits++;
+            }
+        };
+    }
+
+    /**
+     * @return array{0: \ArrayObject<int, array{0: string, 1: string}>, 1: \Closure}
+     */
+    private function dropSink(): array
+    {
+        /** @var \ArrayObject<int, array{0: string, 1: string}> $sink */
+        $sink = new \ArrayObject();
+
+        return [$sink, function (string $record, string $reason) use ($sink): void {
+            $sink[] = [$reason, $record];
+        }];
+    }
+
+    private function consumeAll(KafkaConsumer $consumer, callable $handler, int $polls): void
+    {
+        $calls = 0;
+        $consumer->consume($handler, function () use (&$calls, $polls): bool {
+            return $calls++ >= $polls;
+        });
+    }
+
+    public function test_a_failing_handler_with_no_dlq_and_no_tier_is_retried_in_place_then_committed_with_a_warning(): void
+    {
+        $client = $this->redelivering($this->raw(['bq-attempts' => '0']), 1);
+        [$drops, $onDrop] = $this->dropSink();
+
+        $handled = 0;
+        $this->consumeAll(
+            new KafkaConsumer($client, onDrop: $onDrop),
+            static function () use (&$handled): void {
+                $handled++;
+                throw new RuntimeException('boom');
+            },
+            1,
+        );
+
+        $this->assertSame(3, $handled, 'delivered 3 times in place (the default cap), never more');
+        $this->assertSame(1, $client->commits, 'then the offset is committed once: the partition never stalls');
+        $this->assertCount(1, $drops);
+        $this->assertSame('exhausted', $drops[0][0]);
+        $this->assertStringContainsString('[babelqueue] Terminal drop: reason=exhausted meta_id=msg-1 trace_id=trace-1 queue=orders attempts=3', $drops[0][1]);
+        $this->assertStringNotContainsString('order_id', $drops[0][1]);
+    }
+
+    public function test_the_failed_record_is_not_lost_silently_when_a_later_record_succeeds(): void
+    {
+        // The rdkafka shape: the client never re-delivers in place and commit() commits the LAST RECEIVED record. A
+        // failed record followed by a good one must not vanish unlogged: it is retried before the next poll and, at
+        // the cap, logged and committed.
+        $records = [$this->raw(['bq-attempts' => '0'], self::ENVELOPE), $this->raw([], str_replace('msg-1', 'msg-2', self::ENVELOPE))];
+        $client = new class ($records) implements KafkaConsumerClient {
+            /** @var list<string> */
+            public array $committed = [];
+
+            private int $i = 0;
+
+            private ?string $last = null;
+
+            /** @param list<array{payload: string, headers: array<string, string>, topic?: string}> $records */
+            public function __construct(private readonly array $records)
+            {
+            }
+
+            public function receive(): ?array
+            {
+                $record = $this->records[$this->i++] ?? null;
+                $this->last = $record['payload'] ?? null;
+
+                return $record;
+            }
+
+            public function commit(): void
+            {
+                $this->committed[] = (string) $this->last;
+            }
+        };
+        [$drops, $onDrop] = $this->dropSink();
+
+        $seen = [];
+        $this->consumeAll(new KafkaConsumer($client, onDrop: $onDrop), function (KafkaMessage $m) use (&$seen): void {
+            $seen[] = $m->getMeta()['id'];
+            if ($m->getMeta()['id'] === 'msg-1') {
+                throw new RuntimeException('boom');
+            }
+        }, 2);
+
+        $this->assertSame(['msg-1', 'msg-1', 'msg-1', 'msg-2'], $seen);
+        $this->assertCount(1, $drops, 'the failed record is logged, not silently passed by the next commit');
+        $this->assertStringContainsString('meta_id=msg-1', $drops[0][1]);
+        $this->assertCount(2, $client->committed);
+    }
+
+    public function test_a_failure_then_a_success_within_the_cap_commits_once_and_logs_nothing(): void
+    {
+        $client = $this->redelivering($this->raw(), 1);
+        [$drops, $onDrop] = $this->dropSink();
+
+        $calls = 0;
+        $this->consumeAll(new KafkaConsumer($client, onDrop: $onDrop), static function () use (&$calls): void {
+            if (++$calls === 1) {
+                throw new RuntimeException('transient');
+            }
+        }, 1);
+
+        $this->assertSame(2, $calls);
+        $this->assertSame(1, $client->commits);
+        $this->assertCount(0, $drops);
+    }
+
+    public function test_the_cap_is_configurable_and_a_carried_attempts_count_counts_towards_it(): void
+    {
+        // bq-attempts 2 means this is already the third delivery: with the default cap it is dropped on its first failure.
+        $client = $this->redelivering($this->raw(['bq-attempts' => '2']), 1);
+        [$drops, $onDrop] = $this->dropSink();
+        $handled = 0;
+        $this->consumeAll(new KafkaConsumer($client, onDrop: $onDrop), static function () use (&$handled): void {
+            $handled++;
+            throw new RuntimeException('boom');
+        }, 1);
+        $this->assertSame(1, $handled);
+        $this->assertSame(1, $client->commits);
+        $this->assertStringContainsString('attempts=3', $drops[0][1]);
+
+        $client = $this->redelivering($this->raw(), 1);
+        $handled = 0;
+        $this->consumeAll(new KafkaConsumer($client, maxAttempts: 5), static function () use (&$handled): void {
+            $handled++;
+            throw new RuntimeException('boom');
+        }, 1);
+        $this->assertSame(5, $handled, 'a configured cap of 5');
+        $this->assertSame(1, $client->commits);
+    }
+
+    public function test_an_unknown_urn_under_fail_with_no_dlq_is_bounded_and_logged_as_unknown_urn(): void
+    {
+        $client = $this->redelivering($this->raw(['bq-attempts' => '0'], str_replace('urn:babel:orders:created', 'urn:babel:unknown', self::ENVELOPE)), 1);
+        [$drops, $onDrop] = $this->dropSink();
+
+        $this->consumeAll(new KafkaConsumer($client, onDrop: $onDrop), new Dispatcher('fail', 0), 1);
+
+        $this->assertSame(1, $client->commits, 'the partition is never stuck');
+        $this->assertSame('unknown_urn', $drops[0][0]);
+        $this->assertStringContainsString('reason=unknown_urn meta_id=msg-1 trace_id=trace-1 queue=orders attempts=3', $drops[0][1]);
+    }
+
+    /**
+     * A client shaped like rdkafka: a record is delivered once, never again in place, and commit() commits the LAST
+     * RECEIVED record (so a failed record that is merely left behind is silently passed by the next commit).
+     *
+     * @param  list<array{payload: string, headers: array<string, string>, topic?: string}>  $records
+     */
+    private function rdkafkaLike(array $records): object
+    {
+        return new class ($records) implements KafkaConsumerClient {
+            /** @var list<string> payloads whose offset was committed */
+            public array $committed = [];
+
+            private int $i = 0;
+
+            private ?string $last = null;
+
+            /** @param list<array{payload: string, headers: array<string, string>, topic?: string}> $records */
+            public function __construct(private readonly array $records)
+            {
+            }
+
+            public function receive(): ?array
+            {
+                $record = $this->records[$this->i++] ?? null;
+                $this->last = $record['payload'] ?? null;
+
+                return $record;
+            }
+
+            public function commit(): void
+            {
+                $this->committed[] = (string) $this->last;
+            }
+        };
+    }
+
+    /**
+     * @param  list<array{0: string, 1: string}>  $written  payload, queue of every DLQ write (by reference)
+     */
+    private function recordingPublisher(array &$written, bool $fails = false): DeadLetterPublisher
+    {
+        $transport = Mockery::mock(Transport::class);
+        $transport->shouldReceive('publish')->andReturnUsing(function (string $payload, ?string $queue) use (&$written, $fails): ?string {
+            if ($fails) {
+                throw new RuntimeException('broker down');
+            }
+            $written[] = [$payload, (string) $queue];
+
+            return null;
+        });
+
+        return new DeadLetterPublisher($transport);
+    }
+
+    private function failingDispatcher(Dispatcher $dispatcher, int &$handled): Dispatcher
+    {
+        return $dispatcher->on('urn:babel:orders:created', static function () use (&$handled): void {
+            $handled++;
+            throw new RuntimeException('boom');
+        });
+    }
+
+    public function test_no_tier_with_a_dispatcher_dlq_retries_in_place_and_dead_letters_only_at_the_dispatchers_bound(): void
+    {
+        // The Dispatcher's own cap is the bound, whether it is lower or higher than the consumer's (default 3), and the
+        // consumer's own `maxAttempts` never clips it. A cap of 0 ("no cap") falls back to the consumer's.
+        foreach ([[5, []], [5, ['maxAttempts' => 2]], [4, []], [0, []], [0, ['maxAttempts' => 4]]] as [$dispatcherCap, $options]) {
+            $expected = $dispatcherCap > 0 ? $dispatcherCap : ($options['maxAttempts'] ?? 3);
+            $written = [];
+            $handled = 0;
+            $dispatcher = $this->failingDispatcher(new Dispatcher('fail', $dispatcherCap, $this->recordingPublisher($written)), $handled);
+
+            $client = $this->redelivering($this->raw(['bq-attempts' => '0']), 1);
+            $this->consumeAll(new KafkaConsumer($client, ...$options), $dispatcher, 1);
+
+            $label = 'dispatcher cap ' . $dispatcherCap . ', consumer ' . json_encode($options);
+            $this->assertSame($expected, $handled, $label . ': in-place deliveries, the first failures write nothing');
+            $this->assertCount(1, $written, $label . ': dead-lettered exactly once, at the bound');
+            $this->assertSame('orders.dlq', $written[0][1]);
+            $record = json_decode($written[0][0], true, 512, JSON_THROW_ON_ERROR);
+            $this->assertSame('failed', $record['dead_letter']['reason']);
+            $this->assertSame($expected, $record['dead_letter']['attempts'], $label);
+            $this->assertSame(1, $client->commits, $label . ': then the offset is committed');
+        }
+    }
+
+    public function test_no_tier_with_a_dispatcher_dlq_does_not_lose_a_failed_record_to_the_next_commit(): void
+    {
+        // Regression (rdkafka): m-1 fails, m-2 succeeds. m-1 used to be left behind and passed by m-2's commit with no
+        // DLQ record and no log. Now it is dead-lettered and BOTH offsets are committed.
+        $written = [];
+        $client = $this->rdkafkaLike([
+            $this->raw([], str_replace('msg-1', 'm-1', self::ENVELOPE) . ''),
+            $this->raw([], str_replace('msg-1', 'm-2', self::ENVELOPE)),
+        ]);
+        $dispatcher = (new Dispatcher('fail', 3, $this->recordingPublisher($written)))->on('urn:babel:orders:created', static function (KafkaMessage $m): void {
+            if ($m->getMeta()['id'] === 'm-1') {
+                throw new RuntimeException('boom');
+            }
+        });
+
+        $this->consumeAll(new KafkaConsumer($client), $dispatcher, 2);
+
+        $this->assertCount(1, $written, 'm-1 reached orders.dlq');
+        $this->assertSame('m-1', json_decode($written[0][0], true, 512, JSON_THROW_ON_ERROR)['meta']['id']);
+        $this->assertCount(2, $client->committed, 'both offsets are committed');
+    }
+
+    public function test_the_dispatchers_lower_cap_dead_letters_first_and_a_cap_of_zero_falls_back_to_the_consumer_bound(): void
+    {
+        foreach ([[2, 2], [0, 3]] as [$dispatcherCap, $expectedDeliveries]) {
+            $written = [];
+            $handled = 0;
+            $dispatcher = $this->failingDispatcher(new Dispatcher('fail', $dispatcherCap, $this->recordingPublisher($written)), $handled);
+            $client = $this->redelivering($this->raw(), 1);
+
+            $this->consumeAll(new KafkaConsumer($client), $dispatcher, 1);
+
+            $this->assertSame($expectedDeliveries, $handled, 'dispatcher cap ' . $dispatcherCap);
+            $this->assertCount(1, $written);
+            $this->assertSame($expectedDeliveries, json_decode($written[0][0], true, 512, JSON_THROW_ON_ERROR)['dead_letter']['attempts']);
+            $this->assertSame(1, $client->commits);
+        }
+    }
+
+    public function test_an_unknown_urn_under_fail_is_dead_lettered_as_unknown_urn_at_the_bound(): void
+    {
+        $written = [];
+        $client = $this->redelivering($this->raw([], str_replace('urn:babel:orders:created', 'urn:babel:unknown', self::ENVELOPE)), 1);
+
+        $this->consumeAll(new KafkaConsumer($client), new Dispatcher('fail', 0, $this->recordingPublisher($written)), 1);
+
+        $this->assertCount(1, $written);
+        $this->assertSame('unknown_urn', json_decode($written[0][0], true, 512, JSON_THROW_ON_ERROR)['dead_letter']['reason']);
+        $this->assertSame(1, $client->commits);
+    }
+
+    public function test_a_failed_dlq_write_at_the_bound_leaves_the_record_unsettled(): void
+    {
+        $written = [];
+        $handled = 0;
+        $dispatcher = $this->failingDispatcher(new Dispatcher('fail', 3, $this->recordingPublisher($written, fails: true)), $handled);
+        $client = $this->redelivering($this->raw(), 1);
+        [$drops, $onDrop] = $this->dropSink();
+
+        $this->consumeAll(new KafkaConsumer($client, onDrop: $onDrop), $dispatcher, 1);
+
+        $this->assertSame(0, $client->commits, 'a failed DLQ write is not a terminal drop: nothing is committed');
+        $this->assertCount(0, $drops);
+    }
+
+    public function test_a_poison_only_dlq_producer_does_not_switch_the_handler_failure_bound_off(): void
+    {
+        // Regression: `deadLetterProducer` only receives poison records. With a plain handler a failing record used to
+        // be left behind and passed by the next commit with no log.
+        $producer = Mockery::mock(KafkaProducer::class);
+        $producer->shouldNotReceive('produce');
+        $client = $this->rdkafkaLike([
+            $this->raw([], str_replace('msg-1', 'm-1', self::ENVELOPE)),
+            $this->raw([], str_replace('msg-1', 'm-2', self::ENVELOPE)),
+        ]);
+        [$drops, $onDrop] = $this->dropSink();
+
+        $this->consumeAll(new KafkaConsumer($client, $producer, onDrop: $onDrop), static function (KafkaMessage $m): void {
+            if ($m->getMeta()['id'] === 'm-1') {
+                throw new RuntimeException('boom');
+            }
+        }, 2);
+
+        $this->assertCount(1, $drops);
+        $this->assertSame('exhausted', $drops[0][0]);
+        $this->assertStringContainsString('meta_id=m-1', $drops[0][1]);
+        $this->assertCount(2, $client->committed);
+    }
+
+    public function test_a_transient_retry_router_produce_failure_leaves_the_record_unsettled_never_dropped(): void
+    {
+        // Regression: the router raised the raw producer exception; an unbounded-by-router consumer counted it and,
+        // from bq-attempts 2 on, committed the record away.
+        $producer = Mockery::mock(KafkaProducer::class);
+        $producer->shouldReceive('produce')->andThrow(new RuntimeException('broker down'));
+        $router = new KafkaRetryRouter($producer);
+
+        foreach ([[], ['retryRouter' => $router]] as $options) {
+            $client = $this->redelivering($this->raw(['bq-attempts' => '2']), 1);
+            [$drops, $onDrop] = $this->dropSink();
+            $handled = 0;
+
+            $this->consumeAll(new KafkaConsumer($client, ...($options + ['onDrop' => $onDrop])), function (KafkaMessage $m) use ($router, &$handled): void {
+                $handled++;
+                try {
+                    throw new RuntimeException('handler failed');
+                } catch (\Throwable $e) {
+                    $router->route($m, $e);
+                }
+            }, 1);
+
+            $this->assertSame(1, $handled, 'a failed retry write is not retried through the handler');
+            $this->assertSame(0, $client->commits, 'the record stays unsettled');
+            $this->assertCount(0, $drops);
+        }
+    }
+
+    public function test_the_router_wraps_only_produce_failures_and_keeps_configuration_errors(): void
+    {
+        $producer = Mockery::mock(KafkaProducer::class);
+        $producer->shouldReceive('produce')->andThrow(new RuntimeException('broker down'));
+        $message = new KafkaMessage(EnvelopeCodec::decode(self::ENVELOPE), [], self::ENVELOPE, null, null, 'orders');
+
+        try {
+            (new KafkaRetryRouter($producer))->route($message, new RuntimeException('x'));
+            $this->fail('the failed write must surface');
+        } catch (DeadLetterWriteFailed $e) {
+            $this->assertSame('broker down', $e->getPrevious()?->getMessage());
+        }
+
+        $this->expectException(\BabelQueue\Exceptions\BabelQueueException::class);
+        (new KafkaRetryRouter($producer, []))->route($message, null, 1000); // a delay with no tiers still raises (§6.4)
+    }
+
+    public function test_the_dead_letter_strategy_without_a_publisher_is_dropped_at_once_with_dead_letter_disabled(): void
+    {
+        $client = $this->redelivering($this->raw([], str_replace('urn:babel:orders:created', 'urn:babel:unknown', self::ENVELOPE)), 1);
+        $logged = [];
+        $dispatcher = new Dispatcher('dead_letter', 3, onDrop: function ($m, string $why, ?string $reason) use (&$logged): void {
+            $logged[] = $reason;
+        });
+
+        $this->consumeAll(new KafkaConsumer($client), $dispatcher, 1);
+
+        $this->assertSame(1, $client->commits);
+        $this->assertSame(['dead_letter_disabled'], $logged);
+    }
+
+    public function test_a_failed_dlq_write_is_not_counted_and_never_dropped(): void
+    {
+        $client = $this->redelivering($this->raw(), 6);
+        [$drops, $onDrop] = $this->dropSink();
+
+        $this->consumeAll(new KafkaConsumer($client, onDrop: $onDrop), static function (): void {
+            throw DeadLetterWriteFailed::forQueue('orders.dlq', new RuntimeException('broker down'));
+        }, 6);
+
+        $this->assertSame(0, $client->commits, 'the record stays unsettled so the write is tried again');
+        $this->assertCount(0, $drops);
+    }
+
+    public function test_a_poison_record_without_a_dlq_producer_is_committed_with_a_dead_letter_disabled_warning(): void
+    {
+        $client = $this->redelivering($this->raw(['bq-attempts' => '1'], '{"trace_id":"t-9","meta":{"id":"m-9"},"data":{"a":"\\ud800"}}'), 1);
+        [$drops, $onDrop] = $this->dropSink();
+
+        $this->assertNull((new KafkaConsumer($client, onDrop: $onDrop))->receive());
+
+        $this->assertSame(1, $client->commits);
+        $this->assertCount(1, $drops);
+        $this->assertSame('dead_letter_disabled', $drops[0][0]);
+        // A lone surrogate escape body is not decodable (ADR-0045), so no identity is read from it.
+        $this->assertStringContainsString('reason=dead_letter_disabled meta_id= trace_id= queue=orders attempts=2', $drops[0][1]);
+    }
+
+    public function test_the_default_sink_writes_one_error_log_record(): void
+    {
+        $client = $this->redelivering($this->raw([], '{"trace_id":"t-9","meta":{"id":"m-9"},"job":""}'), 1);
+        $previous = ini_set('error_log', $file = tempnam(sys_get_temp_dir(), 'bqlog'));
+
+        try {
+            (new KafkaConsumer($client))->receive();
+            $logged = (string) file_get_contents($file);
+        } finally {
+            ini_set('error_log', (string) $previous);
+            unlink($file);
+        }
+
+        $this->assertSame(1, substr_count($logged, 'Terminal drop'));
+        $this->assertStringContainsString('reason=dead_letter_disabled meta_id=m-9 trace_id=t-9 queue=orders attempts=1', $logged);
+    }
+
+    public function test_a_cap_below_one_is_refused(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        new KafkaConsumer(Mockery::mock(KafkaConsumerClient::class), maxAttempts: 0);
     }
 }

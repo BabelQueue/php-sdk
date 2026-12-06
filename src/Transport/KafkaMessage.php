@@ -50,6 +50,23 @@ final class KafkaMessage implements ConsumedMessage, HasHeaders, HasQueue, HasRa
     ) {
     }
 
+    /**
+     * A copy that reports `$attempts` as its reconciled attempt count (the envelope's `attempts`); everything else,
+     * the raw body and the `bq-` headers included, is unchanged. {@see KafkaConsumer} uses it to tell a
+     * {@see \BabelQueue\Consume\Dispatcher} how many times the same record has been handed to the handler in place.
+     */
+    public function withAttempts(int $attempts): self
+    {
+        return new self(
+            ['attempts' => $attempts] + $this->envelope,
+            $this->headers,
+            $this->rawBody,
+            $this->routedUrn,
+            $this->key,
+            $this->topic,
+        );
+    }
+
     public function getUrn(): string
     {
         return $this->routedUrn ?? EnvelopeCodec::urn($this->envelope);

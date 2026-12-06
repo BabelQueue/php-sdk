@@ -5,8 +5,13 @@ declare(strict_types=1);
 namespace BabelQueue\Transport;
 
 use BabelQueue\Codec\EnvelopeCodec;
+use BabelQueue\Consume\DeadLetterWriteFailed;
+use BabelQueue\Consume\Dispatcher;
+use BabelQueue\Consume\TerminalDrop;
 use BabelQueue\Contracts\DeadLetterObserver;
 use BabelQueue\DeadLetter\PoisonBody;
+use BabelQueue\Exceptions\UnknownUrnException;
+use InvalidArgumentException;
 use Throwable;
 
 /**
@@ -56,6 +61,33 @@ use Throwable;
  * `default.dlq`: the frame's `topic`, else the `$topic` argument, else the client's single subscribed topic
  * ({@see KafkaSubscriptionDescriptor}). When none of them names it (a multi-topic subscription is ambiguous), the
  * record is committed and dropped with an `error_log` line (section 6.5), so a partition is never wedged.
+ *
+ * **A drop is logged, and no retry is unbounded (ADR-0044).** Committing a record that was neither handled nor
+ * kept (a poison record with no DLQ, or one whose topic cannot be named; a handler failure that used up its attempts
+ * with no DLQ and no retry tiers) is a *terminal drop*: it writes exactly one warning through `$onDrop` (default
+ * `error_log`, {@see TerminalDrop}) carrying `reason` (`exhausted` | `unknown_urn` | `dead_letter_disabled`),
+ * `meta_id`, `trace_id`, `queue` and `attempts`.
+ *
+ * **Bounded in-place retry: whenever there is no retry tier** (broker-bindings.md section 6.5 "No tiers and no DLQ").
+ * When the handler of a valid envelope throws, {@see self::consume()} hands the same record to the handler again (the
+ * offset is not committed in between: the client has no "read this offset again" seam, and a later commit would
+ * silently pass a record that was left behind), up to `$maxAttempts` deliveries in this process (at least the
+ * `bq-attempts` the record carries plus one). The first failure writes nothing. At the bound the record is *ended*
+ * and the offset committed, so the partition never stalls and nothing vanishes unlogged:
+ *
+ *  - handler is a {@see \BabelQueue\Consume\Dispatcher} with a `DeadLetterPublisher`: the record is written to
+ *    `<topic>.dlq` (`dead_letter.attempts` = the count). Each in-place delivery is handed over with `attempts` raised
+ *    by one, and the bound is the **Dispatcher's own `maxAttempts`** (it dead-lettering at its cap, lower or higher than
+ *    this consumer's); only a Dispatcher cap of 0 ("no cap") falls back to this consumer's `$maxAttempts`;
+ *  - any other handler (no DLQ on the handler failure path): one `exhausted` / `unknown_urn` warning and a commit
+ *    (a terminal drop, {@see TerminalDrop}).
+ *
+ * The bound is off only when a `$retryRouter` is given (tiers exist, the router owns the retry / DLQ decision and its
+ * attempts counter) or with `$maxAttempts: null`; a throwing handler then leaves the record uncommitted, exactly as
+ * before, with a one-line warning. A `$deadLetterProducer` does not switch it off: that producer only receives
+ * poison records, never a handler failure. A failed DLQ / retry write ({@see DeadLetterWriteFailed}) is never counted
+ * or dropped: the record stays unsettled. A counter that restarts with the process still guarantees that one record
+ * cannot loop within one process.
  */
 final class KafkaConsumer
 {
@@ -74,6 +106,16 @@ final class KafkaConsumer
      *                              the client ({@see KafkaSubscriptionDescriptor}, single-topic subscriptions only)
      * @param  DeadLetterObserver|null  $observer  told once per poison record the producer accepted for `<topic>.dlq`
      *                                              (ADR-0039 section 5.1); a throwing observer is logged and ignored
+     * @param  int|null  $maxAttempts  total deliveries a record whose handler keeps failing gets in
+     *                                  {@see self::consume()} when there is no retry tier, the first included, before it
+     *                                  is dead-lettered (a Dispatcher with a publisher) or dropped with a warning
+     *                                  (ADR-0044) and committed; at least 1; null = never apply the bound. A
+     *                                  {@see Dispatcher} handler with a publisher uses its own `maxAttempts` instead
+     *                                  (this one only when that is 0)
+     * @param  KafkaRetryRouter|null  $retryRouter  the router the handler routes failures through; its presence means
+     *                                             retry tiers exist, so the in-place bound is not applied
+     * @param  \Closure|null  $onDrop  `fn(string $record, string $reason): void`, told of every terminal drop with the
+     *                                 rendered warning ({@see TerminalDrop}); null = `error_log`
      */
     public function __construct(
         private readonly KafkaConsumerClient $client,
@@ -81,8 +123,15 @@ final class KafkaConsumer
         private readonly string $dlqSuffix = '.dlq',
         private readonly ?string $topic = null,
         private readonly ?DeadLetterObserver $observer = null,
+        private readonly ?int $maxAttempts = 3,
+        private readonly ?\Closure $onDrop = null,
+        private readonly ?KafkaRetryRouter $retryRouter = null,
     ) {
+        if ($maxAttempts !== null && $maxAttempts < 1) {
+            throw new InvalidArgumentException('maxAttempts must be at least 1: a Kafka record that keeps failing must end (ADR-0044).');
+        }
     }
+
 
     /**
      * Poll and decode the next record, with §6 `attempts` reconciled onto the envelope (the
@@ -176,7 +225,13 @@ final class KafkaConsumer
                 // ADR-0036 decision 3: the DLQ is `<consumer queue>.dlq`, never the body's `meta.queue`, never
                 // `default.dlq`. With no queue to name it this is the "no publisher" case of section 6.5: commit and
                 // drop, loudly. Throwing instead would leave the offset uncommitted and wedge the partition.
-                error_log('[babelqueue] A poison Kafka record was dropped: the topic it was read from is unknown (no "topic" in the receive() frame, no $topic, no single-topic KafkaSubscriptionDescriptor), so no <topic>' . $this->dlqSuffix . ' can be named.');
+                $this->logDrop(TerminalDrop::describeRaw(
+                    TerminalDrop::DEAD_LETTER_DISABLED,
+                    $raw['payload'],
+                    null,
+                    $this->headerAttempts($raw['headers']) + 1,
+                    'a poison Kafka record was dropped: the topic it was read from is unknown (no "topic" in the receive() frame, no $topic, no single-topic KafkaSubscriptionDescriptor), so no <topic>' . $this->dlqSuffix . ' can be named',
+                ), TerminalDrop::DEAD_LETTER_DISABLED);
                 $this->commit();
 
                 return;
@@ -197,9 +252,44 @@ final class KafkaConsumer
             );
 
             $this->notify($topic, $topic . $this->dlqSuffix);
+        } else {
+            // §6.5: no DLQ, no retry tiers: commit and drop, visibly (a terminal drop, ADR-0044).
+            $this->logDrop(TerminalDrop::describeRaw(
+                TerminalDrop::DEAD_LETTER_DISABLED,
+                $raw['payload'],
+                $this->sourceTopic($raw),
+                $this->headerAttempts($raw['headers']) + 1,
+                'a poison Kafka record and dead-lettering is off',
+            ), TerminalDrop::DEAD_LETTER_DISABLED);
         }
 
         $this->commit();
+    }
+
+    /**
+     * The `bq-attempts` header of a raw record as an integer (0 when absent or blank).
+     *
+     * @param  array<string, string>  $headers
+     */
+    private function headerAttempts(array $headers): int
+    {
+        $value = $headers['bq-attempts'] ?? null;
+
+        return is_string($value) && $value !== '' ? (int) $value : 0;
+    }
+
+    /**
+     * Write one terminal-drop warning (ADR-0044): through `$onDrop` when set, else `error_log`.
+     */
+    private function logDrop(string $record, string $reason): void
+    {
+        if ($this->onDrop !== null) {
+            ($this->onDrop)($record, $reason);
+
+            return;
+        }
+
+        TerminalDrop::log($record);
     }
 
     /**
@@ -251,15 +341,22 @@ final class KafkaConsumer
 
     /**
      * Run the consume loop: poll each record and pass it to $handler; commit the offset on success
-     * (process-then-commit), or leave it uncommitted if the handler throws (re-delivered on the
-     * next restart/rebalance — at-least-once). Idle (null) polls are skipped. The loop runs until
-     * $shouldStop() returns true (omit it to run forever, the standard worker model).
+     * (process-then-commit). Idle (null) polls are skipped. The loop runs until $shouldStop() returns true (omit it
+     * to run forever, the standard worker model).
+     *
+     * A handler that throws leaves the offset uncommitted. With no DLQ and no retry tier (see the class docblock) the
+     * record is handed to the handler again, up to `$maxAttempts` deliveries, then committed and dropped with one
+     * `exhausted` / `unknown_urn` warning; otherwise (a DLQ or tiers own the retry) it is left uncommitted, once, and
+     * a warning says so, since a later commit moves past it. A {@see DeadLetterWriteFailed} is never counted: the
+     * record stays unsettled.
      *
      * @param  callable(KafkaMessage): void  $handler
      * @param  (callable(): bool)|null  $shouldStop
      */
     public function consume(callable $handler, ?callable $shouldStop = null): void
     {
+        $bounded = $this->isBounded();
+
         while ($shouldStop === null || ! $shouldStop()) {
             $message = $this->receive();
 
@@ -267,14 +364,118 @@ final class KafkaConsumer
                 continue;
             }
 
-            try {
-                $handler($message);
-                $this->commit();
-            } catch (Throwable) {
-                // At-least-once: leave the record uncommitted so it is re-delivered later. A handler
-                // owns poison handling via $message->attempts() (e.g. republish to a retry topic or
-                // <queue>.dlq past a cap), which the §6 retry-topic machinery formalises.
-            }
+            $this->deliver($handler, $message, $bounded);
         }
+    }
+
+    /**
+     * Whether a failing handler is retried in place and then ended by this consumer: whenever the record has no
+     * retry tier to go to. The poison-only `$deadLetterProducer` does not count (it never receives a handler
+     * failure); a {@see Dispatcher} with a `DeadLetterPublisher` ends it by dead-lettering at the bound
+     * ({@see self::deliver()}), a plain handler by a logged drop.
+     */
+    private function isBounded(): bool
+    {
+        return $this->maxAttempts !== null && $this->retryRouter === null;
+    }
+
+    private function deliver(callable $handler, KafkaMessage $message, bool $bounded): void
+    {
+        $deliveries = 0;
+        $carried = $message->attempts();
+        $dispatcher = $handler instanceof Dispatcher && $handler->hasDeadLetters() ? $handler : null;
+        // One bound, one source: a Dispatcher with a publisher decides with its own `maxAttempts` (the consumer's applies
+        // only when the Dispatcher has no cap, 0); every other handler uses the consumer's.
+        $bound = $dispatcher !== null && $dispatcher->maxAttempts() > 0 ? $dispatcher->maxAttempts() : (int) $this->maxAttempts;
+
+        while (true) {
+            $deliveries++;
+            // The delivery count: this process's deliveries of the record, at least the attempts it carries plus one.
+            $counted = max($deliveries, $carried + 1);
+            // A Dispatcher counts `attempts() + 1`; tell it how often the same record has been handed over in place,
+            // otherwise it never gets to its own cap (bq-attempts does not grow without retry topics).
+            $delivered = $dispatcher !== null && $bounded ? $message->withAttempts($counted - 1) : $message;
+
+            try {
+                $handler($delivered);
+            } catch (DeadLetterWriteFailed $e) {
+                // The DLQ / retry write failed: the record stays unsettled so the write is tried again, and it is
+                // not a handler failure (ADR-0044: a failed DLQ write is not a terminal drop).
+                $this->leaveUncommitted($message, $e);
+
+                return;
+            } catch (Throwable $e) {
+                if (! $bounded) {
+                    // A retry router owns the retry (the caller's policy declined to settle it): at-least-once,
+                    // leave the record uncommitted.
+                    $this->leaveUncommitted($message, $e);
+
+                    return;
+                }
+
+                if ($counted < $bound) {
+                    continue; // in place, offset not committed
+                }
+
+                try {
+                    $this->endExhausted($dispatcher, $delivered, $e, $counted);
+                } catch (DeadLetterWriteFailed $writeFailed) {
+                    $this->leaveUncommitted($message, $writeFailed);
+
+                    return;
+                }
+                $this->commitQuietly();
+
+                return;
+            }
+
+            $this->commitQuietly();
+
+            return;
+        }
+    }
+
+    /**
+     * The bound is reached: dead-letter through the Dispatcher's publisher, or drop with the ADR-0044 warning.
+     *
+     * @throws DeadLetterWriteFailed
+     */
+    private function endExhausted(?Dispatcher $dispatcher, KafkaMessage $message, Throwable $e, int $counted): void
+    {
+        if ($dispatcher !== null) {
+            $dispatcher->settleExhausted($message, $e, $counted);
+
+            return;
+        }
+
+        $reason = $e instanceof UnknownUrnException ? TerminalDrop::UNKNOWN_URN : TerminalDrop::EXHAUSTED;
+        $this->logDrop(TerminalDrop::describe(
+            $message,
+            $reason,
+            $counted,
+            ($e instanceof UnknownUrnException ? 'no handler for the URN' : 'the handler kept failing') . ' and there is no DLQ and no retry tier; the offset was committed',
+        ), $reason);
+    }
+
+    /**
+     * Commit, treating a failed commit like the unsettled record it leaves behind (never retried through the
+     * handler, which already succeeded or was dropped).
+     */
+    private function commitQuietly(): void
+    {
+        try {
+            $this->commit();
+        } catch (Throwable $e) {
+            error_log('[babelqueue] The Kafka offset commit failed and the record is left uncommitted: ' . $e::class . ': ' . $e->getMessage());
+        }
+    }
+
+    private function leaveUncommitted(KafkaMessage $message, Throwable $e): void
+    {
+        error_log(sprintf(
+            '[babelqueue] The Kafka record (queue=%s) is left uncommitted after %s: a later commit moves past it unless the client re-reads it',
+            $message->queue() ?? '',
+            $e::class,
+        ));
     }
 }

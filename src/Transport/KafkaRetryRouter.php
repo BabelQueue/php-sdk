@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace BabelQueue\Transport;
 
 use BabelQueue\Codec\EnvelopeCodec;
+use BabelQueue\Consume\DeadLetterWriteFailed;
 use BabelQueue\Contracts\DeadLetterObserver;
 use BabelQueue\DeadLetter\DeadLetter;
 use BabelQueue\Exceptions\BabelQueueException;
@@ -114,8 +115,22 @@ final class KafkaRetryRouter
      * @return bool  true when retried/deferred, false when dead-lettered (attempts exhausted)
      *
      * @throws BabelQueueException  no tiers configured, or `$delayMs` above the largest tier
+     * @throws DeadLetterWriteFailed  the retry / dead-letter produce failed (the original stays unsettled; `getPrevious()` is the producer's exception)
      */
     public function route(KafkaMessage $message, ?Throwable $e = null, ?int $delayMs = null): bool
+    {
+        try {
+            return $this->routeRecord($message, $e, $delayMs);
+        } catch (BabelQueueException $configuration) {
+            throw $configuration; // no tiers, a delay above the largest tier, ...: not a write failure
+        } catch (Throwable $writeError) {
+            // A produce that fails (a transient broker error) is a failed retry / DLQ write, not a handler failure:
+            // the consumer must neither count it nor drop the record (ADR-0044 section 5, ADR-0036 decision 7).
+            throw DeadLetterWriteFailed::forQueue($this->workTopic($message), $writeError);
+        }
+    }
+
+    private function routeRecord(KafkaMessage $message, ?Throwable $e, ?int $delayMs): bool
     {
         $envelope = $message->envelope();
         $workTopic = $this->workTopic($message);

@@ -39,6 +39,9 @@ final class DispatcherTerminationTest extends TestCase
     /** @var list<string> */
     private array $dropped = [];
 
+    /** @var list<string|null> the ADR-0044 `reason` of each drop, parallel to {@see self::$dropped} */
+    private array $droppedReasons = [];
+
     protected function setUp(): void
     {
         EnvelopeCodec::setWarningHandler(static function (): void {
@@ -64,8 +67,9 @@ final class DispatcherTerminationTest extends TestCase
 
     private function onDrop(): \Closure
     {
-        return function (ConsumedMessage $m, string $why): void {
+        return function (ConsumedMessage $m, string $why, ?string $reason = null): void {
             $this->dropped[] = $why;
+            $this->droppedReasons[] = $reason;
         };
     }
 
@@ -184,21 +188,27 @@ final class DispatcherTerminationTest extends TestCase
         $this->assertCount(2, $this->dropped);
     }
 
-    public function test_an_unnameable_queue_on_kafka_without_any_publisher_still_rethrows(): void
+    public function test_an_unnameable_queue_on_kafka_without_any_publisher_rethrows_under_fail_and_drops_under_dead_letter(): void
     {
         $poison = new KafkaMessage(['attempts' => 0], [], '{not json');
         $noMeta = new KafkaMessage(EnvelopeCodec::decode(self::NO_META_QUEUE), [], self::NO_META_QUEUE);
 
+        // `fail` stays bounded by the KafkaConsumer / the retry router: the Dispatcher rethrows.
         foreach ([$poison, $noMeta] as $message) {
             try {
-                (new Dispatcher('dead_letter', 3, onDrop: $this->onDrop()))($message);
-                $this->fail('without a publisher Kafka rethrows');
+                (new Dispatcher('fail', 1, onDrop: $this->onDrop()))($message);
+                $this->fail('without a publisher Kafka rethrows under fail');
             } catch (UnknownUrnException) {
                 $this->addToAssertionCount(1);
             }
         }
 
-        $this->assertSame([], $this->dropped);
+        // `dead_letter` with dead-lettering off is a terminal drop on every message type (ADR-0044 decision 4).
+        foreach ([$poison, $noMeta] as $message) {
+            (new Dispatcher('dead_letter', 3, onDrop: $this->onDrop()))($message);
+        }
+        $this->assertCount(2, $this->dropped);
+        $this->assertSame(['dead_letter_disabled', 'dead_letter_disabled'], $this->droppedReasons);
     }
 
     public function test_the_drop_is_for_pulsar_only_an_unknown_message_type_keeps_rethrowing(): void
@@ -350,15 +360,16 @@ final class DispatcherTerminationTest extends TestCase
         $this->assertCount(1, $this->dropped);
     }
 
-    public function test_poison_with_dead_letter_and_no_publisher_drops_and_logs_on_pulsar_but_rethrows_on_kafka(): void
+    public function test_poison_with_dead_letter_and_no_publisher_drops_and_logs_on_pulsar_and_on_kafka(): void
     {
         $dispatcher = new Dispatcher('dead_letter', onDrop: $this->onDrop());
 
         $dispatcher($this->pulsar('{not json'));
         $this->assertCount(1, $this->dropped);
 
-        $this->expectException(UnknownUrnException::class);
+        // ADR-0044 decision 4: the strategy with the DLQ off is a logged terminal drop on Kafka too, never a rethrow.
         $dispatcher(new KafkaMessage(['attempts' => 0], [], '{not json'));
+        $this->assertSame(['dead_letter_disabled', 'dead_letter_disabled'], $this->droppedReasons);
     }
 
     // -- cap, counted dead_letter.attempts ------------------------------------------------------------
@@ -407,7 +418,8 @@ final class DispatcherTerminationTest extends TestCase
 
         $log = (string) file_get_contents((string) $file);
         unlink((string) $file);
-        $this->assertStringContainsString('[babelqueue] dropped a message (id m-1, delivery 3)', $log);
+        $this->assertSame(1, substr_count($log, 'Terminal drop'), 'exactly one record per terminal drop');
+        $this->assertStringContainsString('[babelqueue] Terminal drop: reason=exhausted meta_id=m-1 trace_id=t-1 queue=orders attempts=3', $log);
         $this->assertStringNotContainsString('order_id', $log);
     }
 
@@ -576,7 +588,7 @@ final class DispatcherTerminationTest extends TestCase
 
     public function test_on_kafka_unknown_urn_fail_and_release_at_the_cap_without_a_publisher_rethrow(): void
     {
-        foreach (['fail', 'release', 'dead_letter'] as $strategy) {
+        foreach (['fail', 'release'] as $strategy) {
             try {
                 (new Dispatcher($strategy, 3, onDrop: $this->onDrop()))($this->kafka(self::BODY, 2));
                 $this->fail($strategy . ' must rethrow on Kafka');
@@ -584,6 +596,16 @@ final class DispatcherTerminationTest extends TestCase
                 $this->assertSame([], $this->dropped);
             }
         }
+    }
+
+    public function test_on_kafka_unknown_urn_dead_letter_without_a_publisher_is_a_logged_terminal_drop_at_once(): void
+    {
+        // ADR-0044 decision 4: it never retries (a retry could never write the record) and never writes a DLQ record.
+        (new Dispatcher('dead_letter', 3, onDrop: $this->onDrop()))($this->kafka(self::BODY, 0));
+
+        $this->assertCount(1, $this->dropped);
+        $this->assertSame(['dead_letter_disabled'], $this->droppedReasons);
+        $this->assertSame([], $this->published);
     }
 
     public function test_on_kafka_the_cap_with_a_publisher_dead_letters_to_the_topic_dlq_with_counted_attempts(): void
@@ -718,5 +740,73 @@ final class DispatcherTerminationTest extends TestCase
 
         $this->assertSame([], $this->published);
         $this->assertCount(1, $this->dropped);
+    }
+
+    // -- ADR-0044: every terminal drop carries its reason ---------------------------------------------
+
+    public function test_every_terminal_drop_names_its_reason(): void
+    {
+        // A handler that kept failing at the cap, no DLQ.
+        $this->failing(new Dispatcher(onDrop: $this->onDrop()))($this->pulsar(self::BODY, 2));
+        // An unknown URN under fail at the cap, no DLQ.
+        (new Dispatcher('fail', 3, onDrop: $this->onDrop()))($this->pulsar(self::BODY, 2));
+        // The dead_letter strategy with dead-lettering off: an unknown URN, a poison body, a version gate.
+        (new Dispatcher('dead_letter', 3, onDrop: $this->onDrop()))($this->pulsar(self::BODY));
+        (new Dispatcher('dead_letter', 3, onDrop: $this->onDrop()))($this->pulsar('{not json'));
+        (new Dispatcher('dead_letter', 3, onDrop: $this->onDrop()))($this->pulsar(self::BODY, 0, $this->gated()));
+        // A poison body on the bounded fail path at the cap.
+        (new Dispatcher('fail', 3, onDrop: $this->onDrop()))($this->pulsar('{not json', 2));
+
+        $this->assertSame(
+            ['exhausted', 'unknown_urn', 'dead_letter_disabled', 'dead_letter_disabled', 'dead_letter_disabled', 'exhausted'],
+            $this->droppedReasons,
+        );
+    }
+
+    public function test_an_explicit_delete_is_not_a_terminal_drop(): void
+    {
+        // An unknown URN under delete is silent; a poison body under delete calls the hook without a reason.
+        (new Dispatcher('delete', 3, onDrop: $this->onDrop()))($this->pulsar(self::BODY));
+        $this->assertSame([], $this->dropped);
+
+        (new Dispatcher('delete', 3, onDrop: $this->onDrop()))($this->pulsar('{not json'));
+        $this->assertSame([null], $this->droppedReasons);
+    }
+
+    public function test_the_terminal_drop_record_carries_the_five_fields_and_never_the_body(): void
+    {
+        $file = tempnam(sys_get_temp_dir(), 'bq-log');
+        $previous = ini_set('error_log', (string) $file);
+
+        try {
+            (new Dispatcher('dead_letter', 3))($this->pulsar(self::BODY, 1));
+            (new Dispatcher('fail', 3))($this->pulsar("{\"job\":\"urn:x\",\"trace_id\":\"t\\nFORGED\",\"meta\":{\"id\":\"a\\r\\nb\"}}", 2));
+        } finally {
+            ini_set('error_log', (string) $previous);
+        }
+
+        $lines = array_values(array_filter(explode("\n", trim((string) file_get_contents((string) $file)))));
+        unlink((string) $file);
+
+        $this->assertCount(2, $lines, 'one record per terminal drop; a newline in the body cannot forge another');
+        $this->assertStringContainsString('[babelqueue] Terminal drop: reason=dead_letter_disabled meta_id=m-1 trace_id=t-1 queue=orders attempts=2 -- ', $lines[0]);
+        $this->assertStringContainsString('reason=unknown_urn meta_id=a b trace_id=t FORGED queue=orders attempts=3', $lines[1]);
+        $this->assertStringNotContainsString('order_id', $lines[0]);
+    }
+
+    public function test_a_gated_pulsar_delivery_logs_the_identity_read_from_the_body(): void
+    {
+        $file = tempnam(sys_get_temp_dir(), 'bq-log');
+        $previous = ini_set('error_log', (string) $file);
+
+        try {
+            (new Dispatcher('fail', 3))($this->pulsar(self::BODY, 0, $this->gated()));
+        } finally {
+            ini_set('error_log', (string) $previous);
+        }
+
+        $log = (string) file_get_contents((string) $file);
+        unlink((string) $file);
+        $this->assertStringContainsString('reason=dead_letter_disabled meta_id=m-1 trace_id=t-1 queue=orders', $log);
     }
 }
