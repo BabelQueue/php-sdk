@@ -23,8 +23,9 @@ use RuntimeException;
  *
  * `version_gate_pulsar` runs through the real `PulsarConsumer` (receive, gate, consume loop) and the real
  * `Consume\Dispatcher`. For the PHP `Dispatcher` "dead_letter: on" means a {@see DeadLetterPublisher} is
- * configured, so `off` means no publisher and nothing can be written; the `dead_letter` strategy rows with
- * `off` therefore assert `expect.outcome_no_writer`. Observed outcome: `ack` = the message is acknowledged and
+ * configured, so `off` means no publisher and nothing can be written; since conformance 1.13.0 (ADR-0044
+ * decision 4) the `dead_letter` strategy rows with `off` expect `ack` (a logged terminal drop) and `dlq_write` is an
+ * input that must not matter. Observed outcome: `ack` = the message is acknowledged and
  * nothing is written, `dlq_raw` = exactly one record on `<queue>.dlq` whose body equals the incoming body byte
  * for byte and which carries no `dead_letter` block, then the message is acknowledged, `unsettled` = neither
  * acknowledged nor retried (negative acknowledgement). In every row the retry producer is never used.
@@ -81,7 +82,7 @@ final class VersionGateConformanceTest extends TestCase
         $label = $case['name'] . ' / ' . $bodyName;
         $expect = $case['expect'];
         $dlqOn = $case['dead_letter'] === 'on';
-        $outcome = $dlqOn ? $expect['outcome'] : ($expect['outcome_no_writer'] ?? $expect['outcome']);
+        $outcome = $expect['outcome'];
         $strategy = (string) ($case['on_unknown_urn'] ?? 'fail');
         $writeFails = ($case['dlq_write'] ?? 'ok') === 'fails';
 
@@ -125,8 +126,10 @@ final class VersionGateConformanceTest extends TestCase
 
         $handled = false;
         $logged = 0;
-        $dispatcher = (new Dispatcher($strategy, 3, $publisher, onDrop: static function () use (&$logged): void {
+        $reasons = [];
+        $dispatcher = (new Dispatcher($strategy, 3, $publisher, onDrop: static function ($m, string $why, ?string $reason = null) use (&$logged, &$reasons): void {
             $logged++;
+            $reasons[] = $reason;
         }))->on('urn:babel:orders:created', static function () use (&$handled): void {
             $handled = true;
         });
@@ -150,6 +153,7 @@ final class VersionGateConformanceTest extends TestCase
                 self::assertSame([1, 0, []], [$acked, $nacked, $written], $label);
                 // Acknowledged and dropped, logged; the explicit `delete` strategy is the silent ack.
                 self::assertSame($strategy === 'delete' ? 0 : 1, $logged, $label . ': the drop is logged unless the strategy is delete');
+                self::assertSame($strategy === 'delete' ? [] : ['dead_letter_disabled'], $reasons, $label . ': a version-gated drop is a dead_letter_disabled terminal drop (ADR-0044)');
                 break;
 
             case 'dlq_raw':
