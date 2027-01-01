@@ -9,6 +9,14 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.32.1] - 2026-12-29
+
+PATCH. No source, public API or wire change; the envelope stays at `schema_version: 1`.
+
+### Changed
+
+- Metadata only: the package description, keywords and the README introduction use the canonical BabelQueue wording.
+
 ## [1.32.0] - 2026-12-05
 
 Implements ADR-0044 (DLQ-disabled fate) and ADR-0045 (a lone surrogate escape is poison) and vendors conformance 1.13.0.
